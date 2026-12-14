@@ -1,0 +1,23 @@
+# Dependencies & build output
+node_modules/
+dist/
+dist-ssr/
+.vercel/
+*.local
+*.log
+*.tsbuildinfo
+npm-debug.log*
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+
+# Python ETL secrets, local raw CSVs, and virtual environments
+etl/.env
+etl/__pycache__/
+etl/raw_crashes.csv
+*.pyc
+.venv/
+venv/
