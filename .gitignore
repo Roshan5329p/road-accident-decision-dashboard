@@ -8,16 +8,25 @@ dist-ssr/
 *.tsbuildinfo
 npm-debug.log*
 
+# Security: environment secrets, keys, and certificates
+.env
+.env.local
+.env.*.local
+etl/.env
+*.key
+*.pem
+
 # Editor & OS files
 .DS_Store
 Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 
-# Python ETL secrets, local raw CSVs, and virtual environments
-etl/.env
-etl/__pycache__/
-etl/raw_crashes.csv
-*.pyc
+# Python caches, virtual environments, and raw data
+__pycache__/
+*.py[cod]
 .venv/
 venv/
+env/
+raw_assets/
+etl/raw_crashes.csv

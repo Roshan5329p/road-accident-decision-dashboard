@@ -1,15 +1,14 @@
 """
-Real-Data Python ETL Pipeline for the Road Accident Analysis & Decision-Support Dashboard.
+Secure Real-Data Python ETL Pipeline for the Road Accident Analysis & Decision-Support Dashboard.
 
 Sources:
 1. data.gov.in API (MoRTH / NCRB) -> src/data/macroStats.json
-2. Local raw_crashes.csv (UK STATS19 / NYC Open Data / Police GIS) -> src/data/crashPoints.json
-3. Elsevier ScienceDirect Search API (X-ELS-APIKey) -> src/data/scienceDirectPapers.json
+2. Elsevier ScienceDirect Search API (X-ELS-APIKey / optional X-ELS-Insttoken) -> src/data/scienceDirectPapers.json
+3. Optional local raw_crashes.csv (UK STATS19 / NYC Open Data / Police GIS) -> src/data/crashPoints.json (--crashes)
 
-Usage:
-    python etl/fetch_real_data.py --all
-    python etl/fetch_real_data.py --macro --crashes --papers
-    python etl/fetch_real_data.py --all --dry-run
+Security Guardrails:
+- Loads credentials strictly from root .env via python-dotenv and os.getenv().
+- Never logs API keys, tokens, headers, or full URLs containing ?api-key=.
 """
 
 from __future__ import annotations
@@ -24,85 +23,80 @@ from typing import Any
 
 import pandas as pd
 import requests
+from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ETL_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT_DIR / "src" / "data"
 
+ROOT_ENV_PATH = ROOT_DIR / ".env"
 MACRO_OUT = DATA_DIR / "macroStats.json"
 CRASHES_OUT = DATA_DIR / "crashPoints.json"
 PAPERS_OUT = DATA_DIR / "scienceDirectPapers.json"
-
 DEFAULT_CSV_PATH = ETL_DIR / "raw_crashes.csv"
 
 
-def load_env_file(env_path: Path) -> None:
-    """Loads key=value pairs from etl/.env without requiring python-dotenv."""
-    try:
-        from dotenv import load_dotenv  # type: ignore
-
-        load_dotenv(env_path)
-        return
-    except ImportError:
-        pass
-
-    if not env_path.exists():
-        return
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+def load_credentials() -> None:
+    """Loads environment variables strictly from the root .env file."""
+    load_dotenv(dotenv_path=ROOT_ENV_PATH, override=False)
 
 
-def is_configured(value: str | None) -> bool:
-    if not value:
-        return False
+def require_env(name: str) -> str:
+    """Returns a non-placeholder credential from os.getenv() or raises a clean error."""
+    value = os.getenv(name, "").strip()
     lowered = value.lower()
-    return not (
-        "your_" in lowered
+    if (
+        not value
+        or lowered.startswith("your_")
         or "placeholder" in lowered
         or lowered in {"changeme", "xxx", "none"}
-    )
+    ):
+        raise EnvironmentError(
+            f"Missing or unconfigured required credential '{name}'. "
+            f"Copy .env.example to .env in the project root and set a valid {name}."
+        )
+    return value
 
 
 def safe_write_json(path: Path, records: list[dict[str, Any]], dry_run: bool) -> None:
     if dry_run:
-        print(f"[DRY-RUN] Would write {len(records)} records to {path}")
+        print(f"[DRY-RUN] Validated {len(records)} records (not written to {path.name}).")
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(records, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"[OK] Wrote {len(records)} records -> {path}")
+    print(f"[OK] Wrote {len(records)} records -> {path.relative_to(ROOT_DIR)}")
 
 
 # ---------------------------------------------------------------------------
 # 1. MoRTH / NCRB Macro Statistics via data.gov.in API
 # ---------------------------------------------------------------------------
 def fetch_macro_stats(dry_run: bool = False) -> bool:
-    api_key = os.getenv("DATA_GOV_API_KEY")
-    resource_id = os.getenv("DATA_GOV_RESOURCE_ID")
+    api_key = require_env("DATA_GOV_API_KEY")
+    resource_id = require_env("DATA_GOV_RESOURCE_ID")
 
-    if not is_configured(api_key) or not is_configured(resource_id):
-        print(
-            "[SKIP] Macro Stats: Set DATA_GOV_API_KEY and DATA_GOV_RESOURCE_ID in etl/.env "
-            "to overwrite src/data/macroStats.json."
-        )
-        return False
-
-    url = f"https://api.data.gov.in/resource/{resource_id}"
+    endpoint = f"https://api.data.gov.in/resource/{resource_id}"
     params = {
         "api-key": api_key,
         "format": "json",
         "limit": 1000,
     }
-    resp = requests.get(url, params=params, timeout=30)
-    resp.raise_for_status()
+
+    try:
+        resp = requests.get(endpoint, params=params, timeout=30)
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"data.gov.in network request failed ({type(exc).__name__})."
+        ) from None
+
+    if not resp.ok:
+        raise RuntimeError(
+            f"data.gov.in API returned HTTP {resp.status_code} for resource '{resource_id}'."
+        )
+
     payload = resp.json()
     raw_records = payload.get("records", [])
     if not raw_records:
-        print("[WARN] data.gov.in API returned 0 records; retaining starter macroStats.json.")
-        return False
+        raise RuntimeError("data.gov.in API returned 0 records.")
 
     df = pd.DataFrame(raw_records)
     col_map = {c.lower().strip(): c for c in df.columns}
@@ -123,11 +117,9 @@ def fetch_macro_stats(dry_run: bool = False) -> bool:
     highway_col = pick("highway", "nh_share")
 
     if not state_col or not total_col or not fatal_col:
-        print(
-            f"[WARN] Unrecognized data.gov.in schema columns: {list(df.columns)}. "
-            "Retaining starter macroStats.json."
+        raise RuntimeError(
+            f"Unrecognized data.gov.in schema columns: {list(df.columns)}."
         )
-        return False
 
     normalized: list[dict[str, Any]] = []
     for _, row in df.iterrows():
@@ -163,39 +155,211 @@ def fetch_macro_stats(dry_run: bool = False) -> bool:
         )
 
     if not normalized:
-        print("[WARN] No valid normalized macro records produced.")
-        return False
+        raise RuntimeError("No valid normalized macro records produced from data.gov.in response.")
 
     safe_write_json(MACRO_OUT, normalized, dry_run=dry_run)
     return True
 
 
 # ---------------------------------------------------------------------------
-# 2. Incident-Level Crash CSV Cleaning + Synthetic-Uniformity Sanity Check
+# 2. Elsevier ScienceDirect / Scopus Countermeasure Studies API
+# ---------------------------------------------------------------------------
+SEARCH_QUERIES = [
+    (
+        "Over-Speeding · Expressway · Car / SUV",
+        "highway speed enforcement road fatality accident prevention",
+        "Point-to-point average speed enforcement and intelligent speed adaptation along high-speed corridors.",
+    ),
+    (
+        "Helmet/Seatbelt Non-Compliance · Two-Wheeler · National Highway",
+        "motorcycle helmet two-wheeler road safety countermeasure",
+        "Automated helmet enforcement and separated two-wheeler service lanes on mixed highway corridors.",
+    ),
+    (
+        "Unlit Corridor · Night - Unlit · Pedestrian / VRU",
+        "street lighting nighttime pedestrian road safety countermeasure",
+        "High-CRI corridor LED illumination, raised pedestrian refuges, and retroreflective markings at unlit crossings.",
+    ),
+    (
+        "Wet Pavement Skidding · Rain · Two-Wheeler",
+        "wet pavement skid resistance road accident safety",
+        "High-friction surface treatments, permeable overlays, and two-wheeler ABS intervention on wet arterials.",
+    ),
+    (
+        "Low-Visibility Fog · Fog · Heavy Truck",
+        "fog visibility highway traffic safety warning",
+        "Visibility-triggered variable message speed advisories and active amber fog delineators.",
+    ),
+    (
+        "Junction Conflict · Urban Arterial · Two-Wheeler",
+        "urban intersection roundabout signal road safety",
+        "Protected signal phasing, modern roundabout geometry, and physical turning channelization.",
+    ),
+]
+
+
+def _query_sciencedirect(
+    headers: dict[str, str], query_text: str
+) -> tuple[int, list[dict[str, Any]]]:
+    endpoint = "https://api.elsevier.com/content/search/sciencedirect"
+    try:
+        resp = requests.get(
+            endpoint,
+            headers=headers,
+            params={"query": query_text, "count": 6},
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"ScienceDirect network request failed ({type(exc).__name__})."
+        ) from None
+
+    if not resp.ok:
+        return resp.status_code, []
+
+    results = resp.json().get("results", [])
+    if not results:
+        results = resp.json().get("search-results", {}).get("entry", [])
+    return resp.status_code, results
+
+
+def _query_scopus(
+    headers: dict[str, str], query_text: str
+) -> tuple[int, list[dict[str, Any]]]:
+    endpoint = "https://api.elsevier.com/content/search/scopus"
+    scopus_query = f"TITLE-ABS-KEY({query_text}) AND PUBYEAR > 2018"
+    try:
+        resp = requests.get(
+            endpoint,
+            headers=headers,
+            params={"query": scopus_query, "count": 6, "sort": "-citedby-count"},
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"Scopus network request failed ({type(exc).__name__})."
+        ) from None
+
+    if not resp.ok:
+        return resp.status_code, []
+
+    entries = resp.json().get("search-results", {}).get("entry", [])
+    return resp.status_code, entries
+
+
+def fetch_sciencedirect_papers(dry_run: bool = False) -> bool:
+    api_key = os.getenv("SCIENCEDIRECT_API_KEY", "").strip() or os.getenv("SCOPUS_API_KEY", "").strip()
+    if not api_key or api_key.lower().startswith("your_"):
+        api_key = require_env("SCIENCEDIRECT_API_KEY")
+
+    inst_token = os.getenv("SCIENCEDIRECT_INSTTOKEN", "").strip()
+
+    headers: dict[str, str] = {
+        "X-ELS-APIKey": api_key,
+        "Accept": "application/json",
+    }
+    if inst_token:
+        headers["X-ELS-Insttoken"] = inst_token
+
+    papers: list[dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    counter = 1
+    source_used = "ScienceDirect"
+
+    for risk_tag, query_text, countermeasure_summary in SEARCH_QUERIES:
+        status, results = _query_sciencedirect(headers, query_text)
+        if status in {401, 403, 404, 405} or not results:
+            scopus_status, scopus_results = _query_scopus(headers, query_text)
+            if scopus_results:
+                source_used = "Scopus"
+                results = scopus_results
+            elif scopus_status >= 400:
+                raise RuntimeError(
+                    f"Elsevier API returned HTTP {scopus_status} on Scopus fallback (ScienceDirect HTTP {status})."
+                )
+
+        for item in results:
+            title = str(item.get("title") or item.get("dc:title") or "").strip()
+            if not title or title.lower() in seen_titles:
+                continue
+            seen_titles.add(title.lower())
+
+            authors_raw = item.get("authors") or item.get("dc:creator")
+            if isinstance(authors_raw, list):
+                authors = ", ".join(
+                    str(a.get("name", "")).strip()
+                    for a in authors_raw[:3]
+                    if isinstance(a, dict)
+                ) or "Elsevier Contributors"
+            else:
+                authors = str(authors_raw or "Elsevier Contributors").strip()
+
+            pub_date = str(item.get("publicationDate") or item.get("prism:coverDate") or "2024")
+            year = int(pub_date[:4]) if pub_date[:4].isdigit() else 2024
+            journal = str(
+                item.get("sourceTitle")
+                or item.get("prism:publicationName")
+                or "Accident Analysis & Prevention"
+            ).strip()
+
+            doi = str(item.get("doi") or item.get("prism:doi") or "").strip()
+            scopus_link = ""
+            for lnk in item.get("link", []) if isinstance(item.get("link"), list) else []:
+                if isinstance(lnk, dict) and lnk.get("@ref") == "scopus":
+                    scopus_link = str(lnk.get("@href", "")).strip()
+                    break
+
+            uri = str(item.get("uri") or item.get("prism:url") or "").strip()
+            url = (
+                f"https://doi.org/{doi}"
+                if doi
+                else (scopus_link or (uri if uri.startswith("https://www.") else "https://www.sciencedirect.com/"))
+            )
+
+            cited_by = item.get("citedby-count")
+            cite_suffix = f" [Scopus Citations: {cited_by}]" if cited_by is not None else ""
+
+            papers.append(
+                {
+                    "id": f"SD-{counter:03d}",
+                    "title": title,
+                    "authors": authors,
+                    "year": year,
+                    "journal": journal,
+                    "riskFactorTag": risk_tag,
+                    "keyIntervention": f"{countermeasure_summary}{cite_suffix}",
+                    "url": url,
+                }
+            )
+            counter += 1
+
+    if not papers:
+        raise RuntimeError("Elsevier API returned 0 matching road safety papers.")
+
+    print(f"[INFO] Retrieved {len(papers)} peer-reviewed records via Elsevier {source_used} API.")
+    safe_write_json(PAPERS_OUT, papers, dry_run=dry_run)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 3. Optional Incident-Level Crash CSV Cleaning + Uniformity Sanity Check
 # ---------------------------------------------------------------------------
 def check_uniformity_sanity(df: pd.DataFrame) -> list[str]:
-    """
-    Flags suspiciously uniform synthetic distributions across hour-of-day,
-    severity mix, and spatial coordinates so analysts notice fake/placeholder CSVs.
-    """
     warnings: list[str] = []
     n = len(df)
     if n < 24:
         warnings.append(f"Small sample size ({n} rows); statistical distribution checks limited.")
         return warnings
 
-    # 1. Hour-of-day uniformity check via Coefficient of Variation
     hour_counts = df["hour"].value_counts().reindex(range(24), fill_value=0).astype(float)
     mean_h = hour_counts.mean()
-    std_h = hour_counts.std(ddof=0)
-    cv_hour = std_h / mean_h if mean_h > 0 else 0.0
+    cv_hour = hour_counts.std(ddof=0) / mean_h if mean_h > 0 else 0.0
     if cv_hour < 0.12:
         warnings.append(
             f"Hourly crash distribution is unusually flat (CV={cv_hour:.3f} < 0.12) — "
             "possible synthetic uniform random timestamps."
         )
 
-    # 2. Severity mix check (real-world crashes are strongly skewed: Slight/Serious >> Fatal)
     sev_shares = df["severity"].value_counts(normalize=True)
     if len(sev_shares) == 3 and (sev_shares.max() - sev_shares.min()) < 0.06:
         warnings.append(
@@ -203,7 +367,6 @@ def check_uniformity_sanity(df: pd.DataFrame) -> list[str]:
             "verify CSV is not uniformly sampled."
         )
 
-    # 3. Spatial grid uniformity check (2D dispersion across 4x4 bounding-box bins)
     lat_bins = pd.qcut(df["lat"], q=4, labels=False, duplicates="drop")
     lon_bins = pd.qcut(df["lon"], q=4, labels=False, duplicates="drop")
     grid_counts = pd.crosstab(lat_bins, lon_bins).values.flatten()
@@ -236,16 +399,13 @@ def process_raw_crashes(dry_run: bool = False) -> bool:
         csv_path = ROOT_DIR / csv_path
 
     if not csv_path.exists():
-        print(
-            f"[SKIP] Incident Crashes: {csv_path} not found. Place a UK STATS19 / NYC Open Data "
-            "CSV there to overwrite src/data/crashPoints.json."
+        raise FileNotFoundError(
+            f"Crash CSV not found at {csv_path}. Place a UK STATS19 / NYC Open Data CSV there first."
         )
-        return False
 
     df = pd.read_csv(csv_path, low_memory=False)
     if df.empty:
-        print(f"[WARN] {csv_path} is empty.")
-        return False
+        raise RuntimeError(f"{csv_path} is empty.")
 
     col_map = {c.lower().strip(): c for c in df.columns}
 
@@ -269,10 +429,7 @@ def process_raw_crashes(dry_run: bool = False) -> bool:
     id_col = pick("accident_index", "collision_id", "id")
 
     if not lat_col or not lon_col or not sev_col:
-        print(
-            f"[WARN] {csv_path} missing required lat/lon/severity columns. Found: {list(df.columns)}"
-        )
-        return False
+        raise RuntimeError(f"Missing required lat/lon/severity columns in {csv_path.name}.")
 
     cleaned_rows: list[dict[str, Any]] = []
     for idx, row in df.iterrows():
@@ -287,7 +444,6 @@ def process_raw_crashes(dry_run: bool = False) -> bool:
         if not severity:
             continue
 
-        # Parse hour 0-23
         hour = 12
         if time_col and pd.notna(row.get(time_col)):
             raw_time = str(row.get(time_col)).strip()
@@ -297,7 +453,6 @@ def process_raw_crashes(dry_run: bool = False) -> bool:
                 hour = int(pd.to_numeric(raw_time, errors="coerce") or 12)
         hour = max(0, min(23, hour))
 
-        # Parse weekend flag
         is_weekend = False
         if date_col and pd.notna(row.get(date_col)):
             dt = pd.to_datetime(row.get(date_col), errors="coerce")
@@ -333,126 +488,39 @@ def process_raw_crashes(dry_run: bool = False) -> bool:
         )
 
     if not cleaned_rows:
-        print("[WARN] 0 valid crash records remained after cleaning.")
-        return False
+        raise RuntimeError("0 valid crash records remained after cleaning.")
 
-    cleaned_df = pd.DataFrame(cleaned_rows)
-    sanity_warnings = check_uniformity_sanity(cleaned_df)
+    sanity_warnings = check_uniformity_sanity(pd.DataFrame(cleaned_rows))
     if sanity_warnings:
         print("[SANITY CHECK WARNINGS]")
         for w in sanity_warnings:
             print(f"  - {w}")
-    else:
-        print(f"[SANITY CHECK PASSED] Distribution across {len(cleaned_rows)} crashes looks non-uniform/realistic.")
 
     safe_write_json(CRASHES_OUT, cleaned_rows[:2500], dry_run=dry_run)
     return True
 
 
-# ---------------------------------------------------------------------------
-# 3. Elsevier ScienceDirect Countermeasure Studies API
-# ---------------------------------------------------------------------------
-SEARCH_QUERIES = [
-    ("Over-Speeding · Expressway", "highway speed enforcement road fatality accident prevention"),
-    ("Helmet/Seatbelt Non-Compliance · Two-Wheeler", "motorcycle helmet two-wheeler road safety countermeasure"),
-    ("Unlit Corridor · Night - Unlit", "street lighting nighttime pedestrian road safety countermeasure"),
-    ("Wet Pavement Skidding · Rain", "wet pavement skid resistance road accident safety"),
-    ("Low-Visibility Fog · Heavy Truck", "fog visibility highway traffic safety warning"),
-    ("Junction Conflict · Urban Arterial", "urban intersection roundabout signal road safety"),
-]
-
-
-def fetch_sciencedirect_papers(dry_run: bool = False) -> bool:
-    api_key = os.getenv("SCIENCEDIRECT_API_KEY")
-    if not is_configured(api_key):
-        print(
-            "[SKIP] ScienceDirect Papers: Set SCIENCEDIRECT_API_KEY in etl/.env "
-            "to overwrite src/data/scienceDirectPapers.json."
-        )
-        return False
-
-    headers = {
-        "X-ELS-APIKey": api_key or "",
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-    }
-    endpoint = "https://api.elsevier.com/content/search/sciencedirect"
-
-    papers: list[dict[str, Any]] = []
-    seen_titles: set[str] = set()
-    counter = 1
-
-    for risk_tag, query_text in SEARCH_QUERIES:
-        resp = requests.put(
-            endpoint,
-            headers=headers,
-            json={"qs": query_text, "display": {"offset": 0, "show": 6}},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        results = resp.json().get("results", [])
-
-        for item in results:
-            title = str(item.get("title", "")).strip()
-            if not title or title.lower() in seen_titles:
-                continue
-            seen_titles.add(title.lower())
-
-            authors_list = item.get("authors", [])
-            if isinstance(authors_list, list):
-                authors = ", ".join(
-                    str(a.get("name", "")).strip() for a in authors_list[:3] if isinstance(a, dict)
-                ) or "ScienceDirect Contributors"
-            else:
-                authors = str(authors_list or "ScienceDirect Contributors")
-
-            pub_date = str(item.get("publicationDate", "2024"))
-            year = int(pub_date[:4]) if pub_date[:4].isdigit() else 2024
-            journal = str(item.get("sourceTitle", "Accident Analysis & Prevention")).strip()
-            doi = str(item.get("doi", "")).strip()
-            uri = str(item.get("uri", "")).strip()
-            url = f"https://doi.org/{doi}" if doi else (uri or "https://www.sciencedirect.com/")
-
-            papers.append(
-                {
-                    "id": f"SD-{counter:03d}",
-                    "title": title,
-                    "authors": authors,
-                    "year": year,
-                    "journal": journal,
-                    "riskFactorTag": risk_tag,
-                    "keyIntervention": f"Evidence-based countermeasure indexed for {risk_tag} ({journal}, {year}).",
-                    "url": url,
-                }
-            )
-            counter += 1
-
-    if not papers:
-        print("[WARN] ScienceDirect API returned 0 papers; retaining starter scienceDirectPapers.json.")
-        return False
-
-    safe_write_json(PAPERS_OUT, papers, dry_run=dry_run)
-    return True
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Road Safety Dashboard Real-Data ETL")
-    parser.add_argument("--all", action="store_true", help="Run all three ETL pipelines")
-    parser.add_argument("--macro", action="store_true", help="Fetch MoRTH/NCRB macroStats.json")
-    parser.add_argument("--crashes", action="store_true", help="Clean raw_crashes.csv -> crashPoints.json")
+    parser = argparse.ArgumentParser(description="Secure Road Safety Dashboard ETL")
+    parser.add_argument("--macro", action="store_true", help="Fetch MoRTH macroStats.json")
     parser.add_argument("--papers", action="store_true", help="Fetch ScienceDirect papers")
+    parser.add_argument("--crashes", action="store_true", help="Clean raw_crashes.csv -> crashPoints.json")
     parser.add_argument("--dry-run", action="store_true", help="Validate without overwriting JSONs")
     args = parser.parse_args()
 
-    load_env_file(ETL_DIR / ".env")
+    load_credentials()
 
-    run_all = args.all or not (args.macro or args.crashes or args.papers)
-    if run_all or args.macro:
-        fetch_macro_stats(dry_run=args.dry_run)
-    if run_all or args.crashes:
-        process_raw_crashes(dry_run=args.dry_run)
-    if run_all or args.papers:
-        fetch_sciencedirect_papers(dry_run=args.dry_run)
+    run_default = not (args.macro or args.papers or args.crashes)
+    try:
+        if run_default or args.macro:
+            fetch_macro_stats(dry_run=args.dry_run)
+        if run_default or args.papers:
+            fetch_sciencedirect_papers(dry_run=args.dry_run)
+        if args.crashes:
+            process_raw_crashes(dry_run=args.dry_run)
+    except (EnvironmentError, FileNotFoundError, RuntimeError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
 
     return 0
 
